@@ -40,6 +40,7 @@ constexpr int32_t kTierMedia[kTiers] = {3, 8, 10};
 constexpr int kDefaultTier = 1;
 
 constexpr double kPollSeconds = 0.1;
+constexpr uint64_t kLabelWatchMs = 5000u;
 
 struct EntityHandle {
     uint64_t low;
@@ -94,6 +95,8 @@ struct Mod {
     std::atomic<uintptr_t> block{0};
     std::atomic<int> tabs{0};
     std::atomic<Wheel> wheel{Wheel::Other};
+    std::atomic<int> label_tier{-1};
+    std::atomic<uint64_t> last_wheel_event{0};
     EntityHandle wheel_entity{};
     SharedHandle ped;
     SharedHandle vehicle;
@@ -256,6 +259,31 @@ void notify_row_flags(uintptr_t block)
     notify(block + kVolumeEnabledOffset);
 }
 
+void notify_tier_text(uintptr_t block)
+{
+    const int tier = wheel_tier();
+    g_mod.label_tier.store(tier, std::memory_order_relaxed);
+    void* const text = localized_text(kTierLabels[tier]);
+    if (text != nullptr && safe_write(block + kTierTextOffset, text))
+        notify(block + kTierTextOffset);
+}
+
+// A car's volume can settle just after the player gets in, with nothing telling the wheel about it.
+// Only looks shortly after the wheel was last updated, so a closed wheel is left alone.
+void refresh_outdated_label()
+{
+    const uintptr_t block = g_mod.block.load(std::memory_order_relaxed);
+    uint8_t shown = 0u;
+    if (block == 0u || g_mod.wheel.load(std::memory_order_relaxed) != Wheel::Car ||
+        !g_mod.vehicle.is(g_mod.wheel_entity) ||
+        GetTickCount64() - g_mod.last_wheel_event.load(std::memory_order_relaxed) > kLabelWatchMs ||
+        running_script() != kWheelScript || !on_radio_tab(block) ||
+        !safe_read(block + kVolumeShownOffset, shown) || shown == 0u)
+        return;
+    if (wheel_tier() != g_mod.label_tier.load(std::memory_order_relaxed))
+        notify_tier_text(block);
+}
+
 bool wheel_event(const NativeFrame* frame, uint64_t& address)
 {
     if (frame->arg_count < 2 || static_cast<uint32_t>(frame->args[0]) != kWheelModel)
@@ -272,6 +300,7 @@ void field_changed_detour(NativeFrame* frame)
         g_mod.field_changed(frame);
         return;
     }
+    g_mod.last_wheel_event.store(GetTickCount64(), std::memory_order_relaxed);
     const uintptr_t offset = static_cast<uintptr_t>(field) - block;
     if (offset != kVolumeLabelOffset && offset != kTabOffset) {
         g_mod.field_changed(frame);
@@ -283,9 +312,7 @@ void field_changed_detour(NativeFrame* frame)
     g_mod.field_changed(frame);
     if (offset == kVolumeLabelOffset && radio_tab) {
         notify_row_flags(block);
-        void* const text = localized_text(kTierLabels[wheel_tier()]);
-        if (text != nullptr && safe_write(block + kTierTextOffset, text))
-            notify(block + kTierTextOffset);
+        notify_tier_text(block);
     } else if (offset == kTabOffset && !radio_tab) {
         set_row_flags(block, 0u);
         notify_row_flags(block);
@@ -387,6 +414,7 @@ void VISE_CALL on_tick(void*, double dt_seconds)
         g_mod.vehicle.set(vehicle);
         if (vehicle.valid() && inv.call<bool>(natives::AUDIO::_GET_ENTITY_RADIO_IS_ON, vehicle, false))
             g_mod.car_tier = tier_of(inv.call<float>(natives::AUDIO::_GET_ENTITY_RADIO_LOUDNESS, vehicle));
+        refresh_outdated_label();
     }
     apply_media_volume(wearing ? g_mod.headphone_tier.load(std::memory_order_relaxed) : g_mod.car_tier);
 }
