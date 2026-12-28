@@ -20,6 +20,8 @@ constexpr uint64_t kRadioTuneCallbackRva = 0x04BF0D50u;
 constexpr uint64_t kRadioLoudnessRva = 0x04BF4060u;
 constexpr uint64_t kSetRadioVolumeRva = 0x04BF8A10u;
 constexpr uint64_t kCreateTextRva = 0x037589B0u;
+constexpr uint64_t kPlayerPedRva = 0x04504480u;
+constexpr uint64_t kVehiclePedIsUsingRva = 0x04BF5050u;
 constexpr uint64_t kWearingHeadphonesRva = 0x043DD7F0u;
 constexpr uint64_t kMediaVolumeRva = 0x09F15E98u;
 
@@ -85,6 +87,8 @@ struct Mod {
     NativeHandler* radio_loudness = nullptr;
     NativeHandler* set_radio_volume = nullptr;
     NativeHandler* create_text = nullptr;
+    NativeHandler* player_ped = nullptr;
+    NativeHandler* vehicle_ped_is_using = nullptr;
     WearingHeadphones* wearing_headphones = nullptr;
     std::atomic<int> tls_slot{-1};
     std::atomic<uintptr_t> block{0};
@@ -175,6 +179,36 @@ float radio_loudness(const EntityHandle& entity)
     float loudness = 0.0f;
     std::memcpy(&loudness, &result, sizeof(loudness));
     return loudness;
+}
+
+// VISE only allows natives inside its own tick, so the hooks call the game's handlers directly.
+// They may write more than a handle with aligned AVX stores, hence the large aligned buffers.
+vise::NativeHandle call_for_handle(NativeHandler* handler, const uint64_t* values, int32_t count)
+{
+    alignas(32) uint64_t args[4]{};
+    alignas(32) uint64_t result[16]{};
+    for (int32_t i = 0; i < count; ++i)
+        args[i] = values[i];
+    NativeFrame frame{args, result, count};
+    handler(&frame);
+    vise::NativeHandle handle{};
+    handle.lo = result[0];
+    handle.hi = result[1];
+    return handle;
+}
+
+// The tick may not have run yet the first time the wheel opens.
+void refresh_player()
+{
+    g_mod.wearing.store(g_mod.wearing_headphones(), std::memory_order_relaxed);
+    const vise::NativeHandle ped = call_for_handle(g_mod.player_ped, nullptr, 0);
+    vise::NativeHandle vehicle{};
+    if (ped.valid()) {
+        const uint64_t args[3] = {ped.lo, ped.hi, 0u};
+        vehicle = call_for_handle(g_mod.vehicle_ped_is_using, args, 3);
+    }
+    g_mod.ped.set(ped);
+    g_mod.vehicle.set(vehicle);
 }
 
 void* localized_text(uint32_t label)
@@ -278,6 +312,7 @@ void radio_tune_callback_detour(NativeFrame* frame)
 {
     const EntityHandle entity = entity_argument(frame);
     if (entity.low != 0u && running_script() == kWheelScript) {
+        refresh_player();
         Wheel wheel = Wheel::Other;
         if (g_mod.ped.is(entity))
             wheel = g_mod.wearing.load(std::memory_order_relaxed) ? Wheel::Headphones : Wheel::Other;
@@ -386,6 +421,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_mod.base = static_cast<uintptr_t>(image.base_address);
     g_mod.image_size = static_cast<uintptr_t>(image.image_size);
     g_mod.create_text = reinterpret_cast<NativeHandler*>(g_mod.base + kCreateTextRva);
+    g_mod.player_ped = reinterpret_cast<NativeHandler*>(g_mod.base + kPlayerPedRva);
+    g_mod.vehicle_ped_is_using = reinterpret_cast<NativeHandler*>(g_mod.base + kVehiclePedIsUsingRva);
     g_mod.wearing_headphones = reinterpret_cast<WearingHeadphones*>(g_mod.base + kWearingHeadphonesRva);
 
     if (!hook(0, kFieldChangedRva, &field_changed_detour, &g_mod.field_changed) ||
