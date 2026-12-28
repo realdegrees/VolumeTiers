@@ -19,7 +19,10 @@ constexpr uint64_t kArrayAppendedRva = 0x044CC770u;
 constexpr uint64_t kRadioTuneCallbackRva = 0x04BF0D50u;
 constexpr uint64_t kRadioLoudnessRva = 0x04BF4060u;
 constexpr uint64_t kSetRadioVolumeRva = 0x04BF8A10u;
+constexpr uint64_t kPushRadioOverrideRva = 0x04BF73E0u;
 constexpr uint64_t kCreateTextRva = 0x037589B0u;
+constexpr uint64_t kPlayerPedRva = 0x04504480u;
+constexpr uint64_t kVehiclePedIsUsingRva = 0x04BF5050u;
 constexpr uint64_t kWearingHeadphonesRva = 0x043DD7F0u;
 constexpr uint64_t kMediaVolumeRva = 0x09F15E98u;
 
@@ -30,6 +33,9 @@ constexpr uint32_t kVolumeLabelOffset = 0x78u;
 constexpr uint32_t kVolumeShownOffset = 0x80u;
 constexpr uint32_t kVolumeEnabledOffset = 0x81u;
 constexpr uint32_t kTierTextOffset = 0x88u;
+// The game updates these fields right before and after the label whenever it fills the radio tab.
+constexpr uint32_t kBeforeLabelOffset = 0xE9u;
+constexpr uint32_t kAfterLabelOffset = 0xD8u;
 
 constexpr int kTiers = 3;
 constexpr uint32_t kTierLabels[kTiers] = {0xD1B837ABu, 0xBEC691C8u, 0xEC91ED5Eu};
@@ -38,6 +44,9 @@ constexpr int32_t kTierMedia[kTiers] = {3, 8, 10};
 constexpr int kDefaultTier = 1;
 
 constexpr double kPollSeconds = 0.1;
+constexpr uint64_t kLabelWatchMs = 5000u;
+constexpr uint64_t kRadioStartMs = 150u;
+constexpr uint64_t kRadioFadeMs = 500u;
 
 struct EntityHandle {
     uint64_t low;
@@ -77,19 +86,30 @@ struct Mod {
     uintptr_t base = 0;
     uintptr_t image_size = 0;
     vise_handle_t tick{};
-    vise_handle_t hooks[6]{};
+    vise_handle_t hooks[7]{};
     NativeHandler* field_changed = nullptr;
     NativeHandler* array_cleared = nullptr;
     NativeHandler* array_appended = nullptr;
     NativeHandler* radio_tune_callback = nullptr;
     NativeHandler* radio_loudness = nullptr;
     NativeHandler* set_radio_volume = nullptr;
+    NativeHandler* push_radio_override = nullptr;
     NativeHandler* create_text = nullptr;
+    NativeHandler* player_ped = nullptr;
+    NativeHandler* vehicle_ped_is_using = nullptr;
     WearingHeadphones* wearing_headphones = nullptr;
     std::atomic<int> tls_slot{-1};
     std::atomic<uintptr_t> block{0};
     std::atomic<int> tabs{0};
     std::atomic<Wheel> wheel{Wheel::Other};
+    std::atomic<int> label_tier{-1};
+    std::atomic<uint64_t> last_wheel_event{0};
+    std::atomic<uint64_t> recent_fields[2]{};
+    std::atomic<bool> radio_on{false};
+    std::atomic<int> starting_tier{-1};
+    std::atomic<uint64_t> starting_time{0};
+    uint64_t radio_heard_time = 0;
+    SRWLOCK media_lock = SRWLOCK_INIT;
     EntityHandle wheel_entity{};
     SharedHandle ped;
     SharedHandle vehicle;
@@ -151,9 +171,11 @@ uint32_t running_script()
     return hash;
 }
 
+// A car can start between two levels, and the game's button then goes to the next level above.
+// Rounding down makes the first press change the level that is shown.
 int tier_of(float volume)
 {
-    return volume < 0.5f ? 0 : volume < 0.875f ? 1 : 2;
+    return volume < kTierVolumes[1] ? 0 : volume < kTierVolumes[2] ? 1 : 2;
 }
 
 bool own_headphones(const EntityHandle& entity)
@@ -175,6 +197,36 @@ float radio_loudness(const EntityHandle& entity)
     float loudness = 0.0f;
     std::memcpy(&loudness, &result, sizeof(loudness));
     return loudness;
+}
+
+// VISE only allows natives inside its own tick, so the hooks call the game's handlers directly.
+// They may write more than a handle with aligned AVX stores, hence the large aligned buffers.
+vise::NativeHandle call_for_handle(NativeHandler* handler, const uint64_t* values, int32_t count)
+{
+    alignas(32) uint64_t args[4]{};
+    alignas(32) uint64_t result[16]{};
+    for (int32_t i = 0; i < count; ++i)
+        args[i] = values[i];
+    NativeFrame frame{args, result, count};
+    handler(&frame);
+    vise::NativeHandle handle{};
+    handle.lo = result[0];
+    handle.hi = result[1];
+    return handle;
+}
+
+// The tick may not have run yet the first time the wheel opens.
+void refresh_player()
+{
+    g_mod.wearing.store(g_mod.wearing_headphones(), std::memory_order_relaxed);
+    const vise::NativeHandle ped = call_for_handle(g_mod.player_ped, nullptr, 0);
+    vise::NativeHandle vehicle{};
+    if (ped.valid()) {
+        const uint64_t args[3] = {ped.lo, ped.hi, 0u};
+        vehicle = call_for_handle(g_mod.vehicle_ped_is_using, args, 3);
+    }
+    g_mod.ped.set(ped);
+    g_mod.vehicle.set(vehicle);
 }
 
 void* localized_text(uint32_t label)
@@ -220,11 +272,61 @@ void notify_row_flags(uintptr_t block)
     notify(block + kVolumeEnabledOffset);
 }
 
+void notify_tier_text(uintptr_t block)
+{
+    const int tier = wheel_tier();
+    g_mod.label_tier.store(tier, std::memory_order_relaxed);
+    void* const text = localized_text(kTierLabels[tier]);
+    if (text != nullptr && safe_write(block + kTierTextOffset, text))
+        notify(block + kTierTextOffset);
+}
+
+void show_row(uintptr_t block)
+{
+    set_row_flags(block, 1u);
+    notify_row_flags(block);
+    notify_tier_text(block);
+}
+
+// A car's volume can settle just after the player gets in, with nothing telling the wheel about it.
+// Only looks shortly after the wheel was last updated, so a closed wheel is left alone.
+void refresh_outdated_label()
+{
+    const uintptr_t block = g_mod.block.load(std::memory_order_relaxed);
+    uint8_t shown = 0u;
+    if (block == 0u || g_mod.wheel.load(std::memory_order_relaxed) != Wheel::Car ||
+        !g_mod.vehicle.is(g_mod.wheel_entity) ||
+        GetTickCount64() - g_mod.last_wheel_event.load(std::memory_order_relaxed) > kLabelWatchMs ||
+        running_script() != kWheelScript || !on_radio_tab(block) ||
+        !safe_read(block + kVolumeShownOffset, shown) || shown == 0u)
+        return;
+    if (wheel_tier() != g_mod.label_tier.load(std::memory_order_relaxed))
+        notify_tier_text(block);
+}
+
 bool wheel_event(const NativeFrame* frame, uint64_t& address)
 {
     if (frame->arg_count < 2 || static_cast<uint32_t>(frame->args[0]) != kWheelModel)
         return false;
     address = frame->args[1];
+    return true;
+}
+
+// The game can move the wheel's data just after filling it, without clearing the tabs again.
+// The order in which it updates the fields around the label gives the new place away.
+bool follow_moved_wheel(uint64_t field)
+{
+    const uint64_t label = g_mod.recent_fields[1].exchange(field, std::memory_order_relaxed);
+    const uint64_t before = g_mod.recent_fields[0].exchange(label, std::memory_order_relaxed);
+    if (before - label != kBeforeLabelOffset - kVolumeLabelOffset ||
+        field - label != kAfterLabelOffset - kVolumeLabelOffset)
+        return false;
+    const uintptr_t block = static_cast<uintptr_t>(field) - kAfterLabelOffset;
+    int32_t tab = -1;
+    if (block == g_mod.block.load(std::memory_order_relaxed) || !safe_read(block + kTabOffset, tab) || tab < 0 ||
+        tab >= g_mod.tabs.load(std::memory_order_relaxed))
+        return false;
+    g_mod.block.store(block, std::memory_order_relaxed);
     return true;
 }
 
@@ -234,6 +336,14 @@ void field_changed_detour(NativeFrame* frame)
     uint64_t field = 0;
     if (block == 0u || g_mod.wheel.load(std::memory_order_relaxed) == Wheel::Other || !wheel_event(frame, field)) {
         g_mod.field_changed(frame);
+        return;
+    }
+    g_mod.last_wheel_event.store(GetTickCount64(), std::memory_order_relaxed);
+    if (follow_moved_wheel(field)) {
+        g_mod.field_changed(frame);
+        const uintptr_t moved = g_mod.block.load(std::memory_order_relaxed);
+        if (on_radio_tab(moved))
+            show_row(moved);
         return;
     }
     const uintptr_t offset = static_cast<uintptr_t>(field) - block;
@@ -246,10 +356,7 @@ void field_changed_detour(NativeFrame* frame)
         set_row_flags(block, 1u);
     g_mod.field_changed(frame);
     if (offset == kVolumeLabelOffset && radio_tab) {
-        notify_row_flags(block);
-        void* const text = localized_text(kTierLabels[wheel_tier()]);
-        if (text != nullptr && safe_write(block + kTierTextOffset, text))
-            notify(block + kTierTextOffset);
+        show_row(block);
     } else if (offset == kTabOffset && !radio_tab) {
         set_row_flags(block, 0u);
         notify_row_flags(block);
@@ -278,6 +385,7 @@ void radio_tune_callback_detour(NativeFrame* frame)
 {
     const EntityHandle entity = entity_argument(frame);
     if (entity.low != 0u && running_script() == kWheelScript) {
+        refresh_player();
         Wheel wheel = Wheel::Other;
         if (g_mod.ped.is(entity))
             wheel = g_mod.wearing.load(std::memory_order_relaxed) ? Wheel::Headphones : Wheel::Other;
@@ -313,7 +421,7 @@ void set_radio_volume_detour(NativeFrame* frame)
     *frame->result = 1u;
 }
 
-void apply_media_volume(int tier)
+void apply_media_volume_locked(int tier)
 {
     int32_t* const media = reinterpret_cast<int32_t*>(g_mod.base + kMediaVolumeRva);
     const int32_t live = *media;
@@ -331,25 +439,72 @@ void apply_media_volume(int tier)
         *media = g_mod.written_volume;
 }
 
+void apply_media_volume(int tier)
+{
+    AcquireSRWLockExclusive(&g_mod.media_lock);
+    apply_media_volume_locked(tier);
+    ReleaseSRWLockExclusive(&g_mod.media_lock);
+}
+
+// The wheel turns a car radio on with this call, about a frame before the music starts.
+// It is also used when the wheel opens, so the level only stays if the radio does come on.
+void push_radio_override_detour(NativeFrame* frame)
+{
+    const EntityHandle entity = entity_argument(frame);
+    if (g_mod.vehicle.is(entity) && !g_mod.radio_on.load(std::memory_order_relaxed) &&
+        !g_mod.wearing.load(std::memory_order_relaxed) && running_script() == kWheelScript) {
+        const float loudness = radio_loudness(entity);
+        if (loudness > 0.0f) {
+            const int tier = tier_of(loudness);
+            g_mod.starting_tier.store(tier, std::memory_order_relaxed);
+            g_mod.starting_time.store(GetTickCount64(), std::memory_order_relaxed);
+            apply_media_volume(tier);
+        }
+    }
+    g_mod.push_radio_override(frame);
+}
+
+// The level stays for a moment after the radio is turned off, while the music fades out.
+int tier_without_radio(bool in_car)
+{
+    const uint64_t started = g_mod.starting_time.load(std::memory_order_relaxed);
+    const uint64_t now = GetTickCount64();
+    if (!in_car)
+        return -1;
+    if (now - started < kRadioStartMs)
+        return g_mod.starting_tier.load(std::memory_order_relaxed);
+    return now - g_mod.radio_heard_time < kRadioFadeMs ? g_mod.car_tier : -1;
+}
+
 void VISE_CALL on_tick(void*, double dt_seconds)
 {
     const bool wearing = g_mod.wearing_headphones();
     g_mod.wearing.store(wearing, std::memory_order_relaxed);
 
     g_mod.since_poll += dt_seconds;
-    if (g_mod.since_poll >= kPollSeconds && g_mod.host.has_natives()) {
-        g_mod.since_poll = 0.0;
+    // A car can already be playing when the player gets in, so this looks every frame.
+    if (g_mod.host.has_natives()) {
         namespace natives = vise::natives;
         const vise::game::NativeInvoker inv(g_mod.host);
-        g_mod.car_tier = -1;
         const auto ped = inv.call<vise::NativeHandle>(natives::PLAYER::PLAYER_PED_ID);
         vise::NativeHandle vehicle{};
         if (ped.valid())
             vehicle = inv.call<vise::NativeHandle>(natives::PED::GET_VEHICLE_PED_IS_USING, ped, false);
         g_mod.ped.set(ped);
         g_mod.vehicle.set(vehicle);
-        if (vehicle.valid() && inv.call<bool>(natives::AUDIO::_GET_ENTITY_RADIO_IS_ON, vehicle, false))
+        const bool radio_on =
+            vehicle.valid() && inv.call<bool>(natives::AUDIO::_GET_ENTITY_RADIO_IS_ON, vehicle, false);
+        g_mod.radio_on.store(radio_on, std::memory_order_relaxed);
+        if (radio_on) {
             g_mod.car_tier = tier_of(inv.call<float>(natives::AUDIO::_GET_ENTITY_RADIO_LOUDNESS, vehicle));
+            g_mod.radio_heard_time = GetTickCount64();
+        } else {
+            g_mod.car_tier = tier_without_radio(vehicle.valid());
+        }
+        if (g_mod.since_poll >= kPollSeconds) {
+            g_mod.since_poll = 0.0;
+            refresh_outdated_label();
+        }
     }
     apply_media_volume(wearing ? g_mod.headphone_tier.load(std::memory_order_relaxed) : g_mod.car_tier);
 }
@@ -386,6 +541,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_mod.base = static_cast<uintptr_t>(image.base_address);
     g_mod.image_size = static_cast<uintptr_t>(image.image_size);
     g_mod.create_text = reinterpret_cast<NativeHandler*>(g_mod.base + kCreateTextRva);
+    g_mod.player_ped = reinterpret_cast<NativeHandler*>(g_mod.base + kPlayerPedRva);
+    g_mod.vehicle_ped_is_using = reinterpret_cast<NativeHandler*>(g_mod.base + kVehiclePedIsUsingRva);
     g_mod.wearing_headphones = reinterpret_cast<WearingHeadphones*>(g_mod.base + kWearingHeadphonesRva);
 
     if (!hook(0, kFieldChangedRva, &field_changed_detour, &g_mod.field_changed) ||
@@ -393,7 +550,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !hook(2, kArrayAppendedRva, &array_appended_detour, &g_mod.array_appended) ||
         !hook(3, kRadioTuneCallbackRva, &radio_tune_callback_detour, &g_mod.radio_tune_callback) ||
         !hook(4, kRadioLoudnessRva, &radio_loudness_detour, &g_mod.radio_loudness) ||
-        !hook(5, kSetRadioVolumeRva, &set_radio_volume_detour, &g_mod.set_radio_volume)) {
+        !hook(5, kSetRadioVolumeRva, &set_radio_volume_detour, &g_mod.set_radio_volume) ||
+        !hook(6, kPushRadioOverrideRva, &push_radio_override_detour, &g_mod.push_radio_override)) {
         for (vise_handle_t& handle : g_mod.hooks) {
             if (handle.id != 0u)
                 (void)api.unregister_hook(handle);
