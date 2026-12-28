@@ -155,9 +155,11 @@ uint32_t running_script()
     return hash;
 }
 
+// A car can start between two levels, and the game's button then goes to the next level above.
+// Rounding down makes the first press change the level that is shown.
 int tier_of(float volume)
 {
-    return volume < 0.5f ? 0 : volume < 0.875f ? 1 : 2;
+    return volume < kTierVolumes[1] ? 0 : volume < kTierVolumes[2] ? 1 : 2;
 }
 
 bool own_headphones(const EntityHandle& entity)
