@@ -19,6 +19,7 @@ constexpr uint64_t kArrayAppendedRva = 0x044CC770u;
 constexpr uint64_t kRadioTuneCallbackRva = 0x04BF0D50u;
 constexpr uint64_t kRadioLoudnessRva = 0x04BF4060u;
 constexpr uint64_t kSetRadioVolumeRva = 0x04BF8A10u;
+constexpr uint64_t kPushRadioOverrideRva = 0x04BF73E0u;
 constexpr uint64_t kCreateTextRva = 0x037589B0u;
 constexpr uint64_t kPlayerPedRva = 0x04504480u;
 constexpr uint64_t kVehiclePedIsUsingRva = 0x04BF5050u;
@@ -44,6 +45,8 @@ constexpr int kDefaultTier = 1;
 
 constexpr double kPollSeconds = 0.1;
 constexpr uint64_t kLabelWatchMs = 5000u;
+constexpr uint64_t kRadioStartMs = 150u;
+constexpr uint64_t kRadioFadeMs = 500u;
 
 struct EntityHandle {
     uint64_t low;
@@ -83,13 +86,14 @@ struct Mod {
     uintptr_t base = 0;
     uintptr_t image_size = 0;
     vise_handle_t tick{};
-    vise_handle_t hooks[6]{};
+    vise_handle_t hooks[7]{};
     NativeHandler* field_changed = nullptr;
     NativeHandler* array_cleared = nullptr;
     NativeHandler* array_appended = nullptr;
     NativeHandler* radio_tune_callback = nullptr;
     NativeHandler* radio_loudness = nullptr;
     NativeHandler* set_radio_volume = nullptr;
+    NativeHandler* push_radio_override = nullptr;
     NativeHandler* create_text = nullptr;
     NativeHandler* player_ped = nullptr;
     NativeHandler* vehicle_ped_is_using = nullptr;
@@ -101,6 +105,11 @@ struct Mod {
     std::atomic<int> label_tier{-1};
     std::atomic<uint64_t> last_wheel_event{0};
     std::atomic<uint64_t> recent_fields[2]{};
+    std::atomic<bool> radio_on{false};
+    std::atomic<int> starting_tier{-1};
+    std::atomic<uint64_t> starting_time{0};
+    uint64_t radio_heard_time = 0;
+    SRWLOCK media_lock = SRWLOCK_INIT;
     EntityHandle wheel_entity{};
     SharedHandle ped;
     SharedHandle vehicle;
@@ -412,7 +421,7 @@ void set_radio_volume_detour(NativeFrame* frame)
     *frame->result = 1u;
 }
 
-void apply_media_volume(int tier)
+void apply_media_volume_locked(int tier)
 {
     int32_t* const media = reinterpret_cast<int32_t*>(g_mod.base + kMediaVolumeRva);
     const int32_t live = *media;
@@ -430,26 +439,72 @@ void apply_media_volume(int tier)
         *media = g_mod.written_volume;
 }
 
+void apply_media_volume(int tier)
+{
+    AcquireSRWLockExclusive(&g_mod.media_lock);
+    apply_media_volume_locked(tier);
+    ReleaseSRWLockExclusive(&g_mod.media_lock);
+}
+
+// The wheel turns a car radio on with this call, about a frame before the music starts.
+// It is also used when the wheel opens, so the level only stays if the radio does come on.
+void push_radio_override_detour(NativeFrame* frame)
+{
+    const EntityHandle entity = entity_argument(frame);
+    if (g_mod.vehicle.is(entity) && !g_mod.radio_on.load(std::memory_order_relaxed) &&
+        !g_mod.wearing.load(std::memory_order_relaxed) && running_script() == kWheelScript) {
+        const float loudness = radio_loudness(entity);
+        if (loudness > 0.0f) {
+            const int tier = tier_of(loudness);
+            g_mod.starting_tier.store(tier, std::memory_order_relaxed);
+            g_mod.starting_time.store(GetTickCount64(), std::memory_order_relaxed);
+            apply_media_volume(tier);
+        }
+    }
+    g_mod.push_radio_override(frame);
+}
+
+// The level stays for a moment after the radio is turned off, while the music fades out.
+int tier_without_radio(bool in_car)
+{
+    const uint64_t started = g_mod.starting_time.load(std::memory_order_relaxed);
+    const uint64_t now = GetTickCount64();
+    if (!in_car)
+        return -1;
+    if (now - started < kRadioStartMs)
+        return g_mod.starting_tier.load(std::memory_order_relaxed);
+    return now - g_mod.radio_heard_time < kRadioFadeMs ? g_mod.car_tier : -1;
+}
+
 void VISE_CALL on_tick(void*, double dt_seconds)
 {
     const bool wearing = g_mod.wearing_headphones();
     g_mod.wearing.store(wearing, std::memory_order_relaxed);
 
     g_mod.since_poll += dt_seconds;
-    if (g_mod.since_poll >= kPollSeconds && g_mod.host.has_natives()) {
-        g_mod.since_poll = 0.0;
+    // A car can already be playing when the player gets in, so this looks every frame.
+    if (g_mod.host.has_natives()) {
         namespace natives = vise::natives;
         const vise::game::NativeInvoker inv(g_mod.host);
-        g_mod.car_tier = -1;
         const auto ped = inv.call<vise::NativeHandle>(natives::PLAYER::PLAYER_PED_ID);
         vise::NativeHandle vehicle{};
         if (ped.valid())
             vehicle = inv.call<vise::NativeHandle>(natives::PED::GET_VEHICLE_PED_IS_USING, ped, false);
         g_mod.ped.set(ped);
         g_mod.vehicle.set(vehicle);
-        if (vehicle.valid() && inv.call<bool>(natives::AUDIO::_GET_ENTITY_RADIO_IS_ON, vehicle, false))
+        const bool radio_on =
+            vehicle.valid() && inv.call<bool>(natives::AUDIO::_GET_ENTITY_RADIO_IS_ON, vehicle, false);
+        g_mod.radio_on.store(radio_on, std::memory_order_relaxed);
+        if (radio_on) {
             g_mod.car_tier = tier_of(inv.call<float>(natives::AUDIO::_GET_ENTITY_RADIO_LOUDNESS, vehicle));
-        refresh_outdated_label();
+            g_mod.radio_heard_time = GetTickCount64();
+        } else {
+            g_mod.car_tier = tier_without_radio(vehicle.valid());
+        }
+        if (g_mod.since_poll >= kPollSeconds) {
+            g_mod.since_poll = 0.0;
+            refresh_outdated_label();
+        }
     }
     apply_media_volume(wearing ? g_mod.headphone_tier.load(std::memory_order_relaxed) : g_mod.car_tier);
 }
@@ -495,7 +550,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !hook(2, kArrayAppendedRva, &array_appended_detour, &g_mod.array_appended) ||
         !hook(3, kRadioTuneCallbackRva, &radio_tune_callback_detour, &g_mod.radio_tune_callback) ||
         !hook(4, kRadioLoudnessRva, &radio_loudness_detour, &g_mod.radio_loudness) ||
-        !hook(5, kSetRadioVolumeRva, &set_radio_volume_detour, &g_mod.set_radio_volume)) {
+        !hook(5, kSetRadioVolumeRva, &set_radio_volume_detour, &g_mod.set_radio_volume) ||
+        !hook(6, kPushRadioOverrideRva, &push_radio_override_detour, &g_mod.push_radio_override)) {
         for (vise_handle_t& handle : g_mod.hooks) {
             if (handle.id != 0u)
                 (void)api.unregister_hook(handle);
