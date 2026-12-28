@@ -32,6 +32,9 @@ constexpr uint32_t kVolumeLabelOffset = 0x78u;
 constexpr uint32_t kVolumeShownOffset = 0x80u;
 constexpr uint32_t kVolumeEnabledOffset = 0x81u;
 constexpr uint32_t kTierTextOffset = 0x88u;
+// The game updates these fields right before and after the label whenever it fills the radio tab.
+constexpr uint32_t kBeforeLabelOffset = 0xE9u;
+constexpr uint32_t kAfterLabelOffset = 0xD8u;
 
 constexpr int kTiers = 3;
 constexpr uint32_t kTierLabels[kTiers] = {0xD1B837ABu, 0xBEC691C8u, 0xEC91ED5Eu};
@@ -97,6 +100,7 @@ struct Mod {
     std::atomic<Wheel> wheel{Wheel::Other};
     std::atomic<int> label_tier{-1};
     std::atomic<uint64_t> last_wheel_event{0};
+    std::atomic<uint64_t> recent_fields[2]{};
     EntityHandle wheel_entity{};
     SharedHandle ped;
     SharedHandle vehicle;
@@ -268,6 +272,13 @@ void notify_tier_text(uintptr_t block)
         notify(block + kTierTextOffset);
 }
 
+void show_row(uintptr_t block)
+{
+    set_row_flags(block, 1u);
+    notify_row_flags(block);
+    notify_tier_text(block);
+}
+
 // A car's volume can settle just after the player gets in, with nothing telling the wheel about it.
 // Only looks shortly after the wheel was last updated, so a closed wheel is left alone.
 void refresh_outdated_label()
@@ -292,6 +303,24 @@ bool wheel_event(const NativeFrame* frame, uint64_t& address)
     return true;
 }
 
+// The game can move the wheel's data just after filling it, without clearing the tabs again.
+// The order in which it updates the fields around the label gives the new place away.
+bool follow_moved_wheel(uint64_t field)
+{
+    const uint64_t label = g_mod.recent_fields[1].exchange(field, std::memory_order_relaxed);
+    const uint64_t before = g_mod.recent_fields[0].exchange(label, std::memory_order_relaxed);
+    if (before - label != kBeforeLabelOffset - kVolumeLabelOffset ||
+        field - label != kAfterLabelOffset - kVolumeLabelOffset)
+        return false;
+    const uintptr_t block = static_cast<uintptr_t>(field) - kAfterLabelOffset;
+    int32_t tab = -1;
+    if (block == g_mod.block.load(std::memory_order_relaxed) || !safe_read(block + kTabOffset, tab) || tab < 0 ||
+        tab >= g_mod.tabs.load(std::memory_order_relaxed))
+        return false;
+    g_mod.block.store(block, std::memory_order_relaxed);
+    return true;
+}
+
 void field_changed_detour(NativeFrame* frame)
 {
     const uintptr_t block = g_mod.block.load(std::memory_order_relaxed);
@@ -301,6 +330,13 @@ void field_changed_detour(NativeFrame* frame)
         return;
     }
     g_mod.last_wheel_event.store(GetTickCount64(), std::memory_order_relaxed);
+    if (follow_moved_wheel(field)) {
+        g_mod.field_changed(frame);
+        const uintptr_t moved = g_mod.block.load(std::memory_order_relaxed);
+        if (on_radio_tab(moved))
+            show_row(moved);
+        return;
+    }
     const uintptr_t offset = static_cast<uintptr_t>(field) - block;
     if (offset != kVolumeLabelOffset && offset != kTabOffset) {
         g_mod.field_changed(frame);
@@ -311,8 +347,7 @@ void field_changed_detour(NativeFrame* frame)
         set_row_flags(block, 1u);
     g_mod.field_changed(frame);
     if (offset == kVolumeLabelOffset && radio_tab) {
-        notify_row_flags(block);
-        notify_tier_text(block);
+        show_row(block);
     } else if (offset == kTabOffset && !radio_tab) {
         set_row_flags(block, 0u);
         notify_row_flags(block);
